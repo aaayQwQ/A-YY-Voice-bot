@@ -8,7 +8,7 @@ on:
     branches:
       - main
     paths:
-      - "src/main"
+      - "src/main.cpp"
       - ".github/workflows/build-dll.yml"
 
 jobs:
@@ -19,11 +19,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Prepare MinHook and verify src/main
+      - name: Prepare MinHook and verify src/main.cpp
         shell: pwsh
         run: |
-          if (-not (Test-Path "src/main")) {
-            Write-Error "src/main not found"
+          if (-not (Test-Path "src/main.cpp")) {
+            Write-Error "src/main.cpp not found"
             exit 1
           }
 
@@ -53,7 +53,7 @@ jobs:
           )
           cl.exe /nologo /std:c++17 /O2 /GS /sdl /EHsc /LD `
             /I. /Iinclude /Imh_c /Imh_c/hde `
-            /TP src/main `
+            src/main.cpp `
             @cSrcs `
             /Fe:bot_hook_x64.dll `
             /link psapi.lib user32.lib advapi32.lib
