@@ -10,6 +10,7 @@ on:
     paths:
       - "src/main.cpp"
       - "src/loader.cpp"
+      - "src/loader.cpp"
       - "src/yy_bot.ini"
       - "yy_bot.ini"
       - ".github/workflows/build-dll.yml"
