@@ -303,7 +303,6 @@ int wmain(int argc, wchar_t** argv) {
             std::fwprintf(stderr, L"[ERR] DLL not found: %ls\n", dll_path);
             return 3;
         }
-        AllowSetForegroundWindow(pid);
         if (!InjectDll(pid, full_dll)) return 4;
         injected_here = true;
         std::wprintf(L"[OK] Injected into PID %lu\n", pid);
