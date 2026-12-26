@@ -122,9 +122,13 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t interactive_target[MAX_PATH] = {};
     bool interactive = (argc < 2);
     if (interactive) {
-        std::wprintf(L"YY Voice Bot Loader (x64)\n");
-        std::wprintf(L"请输入 YY 客户端进程名或 PID（例如 YY.exe），直接回车退出：\n> ");
-        if (!fgetws(interactive_target, MAX_PATH, stdin)) return 1;
+        SetConsoleOutputCP(CP_UTF8);
+        const wchar_t* prompt = L"YY Voice Bot Loader (x64)\r\n请输入 YY 客户端进程名或 PID（例如 YY.exe），直接回车退出：\r\n> ";
+        DWORD prompt_written = 0;
+        WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), prompt, static_cast<DWORD>(wcslen(prompt)), &prompt_written, nullptr);
+        DWORD input_len = 0;
+        if (!ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), interactive_target, MAX_PATH - 1, &input_len, nullptr)) return 1;
+        interactive_target[input_len] = L'\0';
         size_t len = wcslen(interactive_target);
         while (len > 0 && (interactive_target[len - 1] == L'\n' || interactive_target[len - 1] == L'\r')) {
             interactive_target[--len] = L'\\0';
