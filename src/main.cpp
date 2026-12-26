@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <algorithm>
 #include <tlhelp32.h>
 #include <vector>
 #include <cctype>
@@ -51,6 +52,7 @@ struct BotConfig {
     bool        send_welcome_messages = true;
     wchar_t     target_module[128] = L"";
     char        pattern[512]       = "";
+    wchar_t     expected_version[32] = L"9.60.0.0";
     char        welcome_tpl[kTplMaxLen] = "欢迎 {nick} ({uid}) 进入频道！";
 };
 
@@ -226,7 +228,6 @@ void InspectModuleExports(const MODULEENTRY32W& module) {
             ContainsTokenInsensitive(name, "send") ||
             ContainsTokenInsensitive(name, "room") ||
             ContainsTokenInsensitive(name, "talk") ||
-            ContainsTokenInsensitive(name, "im") ||
             ContainsTokenInsensitive(name, "msg")) {
             char line[320];
             std::snprintf(line, sizeof(line), "module=%ls | export=%s | rva=0x%08lX",
@@ -264,7 +265,15 @@ void LogModuleVersion(const MODULEENTRY32W& module) {
                   "name=%ls | version=%ls | base=%p | image_size=%lu | path=%s",
                   module.szModule, version, module.modBaseAddr,
                   module.modBaseSize, path_utf8);
-    AppendLog(_wcsicmp(module.szModule, L"YY.exe") == 0 ? "YY_VERSION" : "MODULE", line);
+    const bool is_main_yy = _wcsicmp(module.szModule, L"YY.exe") == 0;
+    AppendLog(is_main_yy ? "YY_VERSION" : "MODULE", line);
+    if (is_main_yy) {
+        AppendLog(_wcsicmp(version, g_bot.cfg.expected_version) == 0
+                      ? "YY_VERSION_MATCH" : "YY_VERSION_MISMATCH",
+                  _wcsicmp(version, g_bot.cfg.expected_version) == 0
+                      ? "client file version matches configured target"
+                      : "client file version differs from configured target; verify this YY build");
+    }
     InspectModuleExports(module);
 }
 
@@ -291,10 +300,13 @@ void DiscoverClientModules() {
     }
     CloseHandle(snapshot);
 
-    char summary[128];
+    char expected_utf8[64]{};
+    WideCharToMultiByte(CP_UTF8, 0, g_bot.cfg.expected_version, -1,
+                        expected_utf8, sizeof(expected_utf8), nullptr, nullptr);
+    char summary[160];
     std::snprintf(summary, sizeof(summary),
-                  "loaded_modules=%u | expected_yy_version=9.60.0.0",
-                  count);
+                  "loaded_modules=%u | expected_yy_version=%s",
+                  count, expected_utf8);
     AppendLog("MODULE_SCAN_DONE", summary);
 }
 
@@ -515,6 +527,8 @@ void LoadConfig() {
     g_bot.cfg.send_welcome_messages = GetPrivateProfileIntA("chat", "send_welcome_messages", 1, "yy_bot.ini") != 0;
 
     GetPrivateProfileStringW(L"hook", L"target_module", L"", g_bot.cfg.target_module, 128, g_bot.cfg_path);
+    GetPrivateProfileStringW(L"client", L"expected_version", L"9.60.0.0",
+                             g_bot.cfg.expected_version, _countof(g_bot.cfg.expected_version), g_bot.cfg_path);
     GetPrivateProfileStringA("hook", "pattern", "", g_bot.cfg.pattern, sizeof(g_bot.cfg.pattern), "yy_bot.ini");
     GetPrivateProfileStringA("bot", "welcome_template", "欢迎 {nick} ({uid}) 进入频道！",
                              g_bot.cfg.welcome_tpl, sizeof(g_bot.cfg.welcome_tpl), "yy_bot.ini");
