@@ -126,7 +126,7 @@ int wmain(int argc, wchar_t** argv) {
         std::wprintf(L"请输入 YY 客户端进程名或 PID（例如 YY.exe），直接回车退出：\n> ");
         if (!fgetws(interactive_target, MAX_PATH, stdin)) return 1;
         size_t len = wcslen(interactive_target);
-        while (len > 0 && (interactive_target[len - 1] == L'\\n' || interactive_target[len - 1] == L'\\r')) {
+        while (len > 0 && (interactive_target[len - 1] == L'\n' || interactive_target[len - 1] == L'\r')) {
             interactive_target[--len] = L'\\0';
         }
         if (len == 0) {
@@ -149,14 +149,14 @@ int wmain(int argc, wchar_t** argv) {
     DWORD pid = static_cast<DWORD>(wcstoul(argv[1], nullptr, 10));
     if (pid == 0) pid = FindPidByName(argv[1]);
     if (pid == 0) {
-        std::fwprintf(stderr, L"[ERR] Cannot resolve target process: %s\n", argv[1]);
+        std::fwprintf(stderr, L"[ERR] Cannot resolve target process: %ls\n", argv[1]);
         return 2;
     }
 
     wchar_t full_dll[MAX_PATH]{};
     if (!attach_only) {
         if (GetFullPathNameW(dll_path, MAX_PATH, full_dll, nullptr) == 0 || GetFileAttributesW(full_dll) == INVALID_FILE_ATTRIBUTES) {
-            std::fwprintf(stderr, L"[ERR] DLL not found: %s\n", dll_path);
+            std::fwprintf(stderr, L"[ERR] DLL not found: %ls\n", dll_path);
             return 3;
         }
         if (!InjectDll(pid, full_dll)) return 4;
