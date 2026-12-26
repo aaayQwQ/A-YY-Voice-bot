@@ -8,7 +8,7 @@ on:
     branches:
       - main
     paths:
-      - "main.cpp"
+      - "**/*.cpp"
       - ".github/workflows/build-dll.yml"
 
 jobs:
@@ -19,14 +19,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download MinHook
+      - name: Locate main.cpp and prepare MinHook
         shell: pwsh
         run: |
+          $main = Get-ChildItem -Path . -Filter "main.cpp" -File | Select-Object -First 1
+          if (-not $main) {
+            $main = Get-ChildItem -Path . -Recurse -Filter "main.cpp" -File | Select-Object -First 1
+          }
+          if (-not $main) {
+            Write-Error "找不到 main.cpp，请检查仓库目录。"
+            exit 1
+          }
+          $workDir = $main.Directory.FullName
+          Set-Location $workDir
+          "WORK_DIR=$workDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
           $url = "https://github.com/TsudaKageyu/minhook/archive/refs/heads/master.zip"
           Invoke-WebRequest -Uri $url -OutFile minhook.zip
           Expand-Archive -Path minhook.zip -DestinationPath mh_src -Force
-          Copy-Item "mh_src/minhook-master/include/MinHook.h" -Destination "."
-          Copy-Item -Recurse "mh_src/minhook-master/src" -Destination "mh_c"
+
+          # 满足 mh_c/hook.c 对 ../include/MinHook.h 的相对路径引用
+          New-Item -ItemType Directory -Path "include" -Force | Out-Null
+          Copy-Item "mh_src/minhook-master/include/MinHook.h" -Destination "include/MinHook.h" -Force
+          Copy-Item "mh_src/minhook-master/include/MinHook.h" -Destination "MinHook.h" -Force
+          Copy-Item -Recurse "mh_src/minhook-master/src" -Destination "mh_c" -Force
 
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
@@ -35,6 +51,7 @@ jobs:
 
       - name: Build bot_hook_x64.dll
         shell: pwsh
+        working-directory: ${{ env.WORK_DIR }}
         run: |
           $srcs = @(
             "main.cpp",
@@ -45,7 +62,7 @@ jobs:
             "mh_c/hde/hde64.c"
           )
           cl.exe /nologo /std:c++17 /O2 /GS /sdl /EHsc /LD `
-            /I. /Imh_c /Imh_c/hde `
+            /I. /Iinclude /Imh_c /Imh_c/hde `
             @srcs `
             /Fe:bot_hook_x64.dll `
             /link psapi.lib user32.lib advapi32.lib
@@ -55,4 +72,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: yy-bot-v1.0.0-x64
-          path: bot_hook_x64.dll
+          path: ${{ env.WORK_DIR }}/bot_hook_x64.dll
