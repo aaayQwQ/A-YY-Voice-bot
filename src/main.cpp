@@ -9,6 +9,10 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <string>
+#include <cwctype>
+#include <UIAutomation.h>
+#include <oleauto.h>
 
 #include "MinHook.h"
 
@@ -32,6 +36,7 @@ struct WelcomeEvent {
     char      uid[kUidMaxLen];
     char      nick[kNickMaxLen];
     char      formatted[kMsgMaxLen];
+    char      message[kMsgMaxLen];
     ULONGLONG tick;
 };
 
@@ -41,6 +46,9 @@ struct BotConfig {
     ULONGLONG   gc_interval_ms     = 15000ULL;
     bool        dry_run            = true;
     bool        hook_enabled       = false;
+    bool        chat_enabled       = true;
+    bool        send_startup_message = true;
+    bool        send_welcome_messages = true;
     wchar_t     target_module[128] = L"";
     char        pattern[512]       = "";
     char        welcome_tpl[kTplMaxLen] = "欢迎 {nick} ({uid}) 进入频道！";
@@ -57,6 +65,8 @@ struct BotStats {
     uint64_t seh_caught;
     uint64_t queue_depth;
     uint64_t dedup_used;
+    uint64_t chat_sent;
+    uint64_t chat_failed;
     uint32_t dry_run;
     uint32_t reserved;
 };
@@ -93,6 +103,8 @@ struct BotRuntime {
     std::atomic<uint64_t> gc_runs{0};
     std::atomic<uint64_t> gc_evicted{0};
     std::atomic<uint64_t> seh_caught{0};
+    std::atomic<uint64_t> chat_sent{0};
+    std::atomic<uint64_t> chat_failed{0};
 
     wchar_t           dir_path[MAX_PATH]{};
     wchar_t           log_path[MAX_PATH]{};
@@ -141,6 +153,300 @@ void AppendLog(const char* level, const char* msg) {
         WriteFile(h, line, static_cast<DWORD>(n), &written, nullptr);
     }
     CloseHandle(h);
+}
+
+
+struct MainWindowSearch {
+    DWORD pid;
+    HWND window;
+    long long area;
+};
+
+BOOL CALLBACK FindMainWindowForPid(HWND hwnd, LPARAM parameter) {
+    auto* search = reinterpret_cast<MainWindowSearch*>(parameter);
+    DWORD owner_pid = 0;
+    GetWindowThreadProcessId(hwnd, &owner_pid);
+    if (owner_pid != search->pid || !IsWindowVisible(hwnd) ||
+        GetWindow(hwnd, GW_OWNER) != nullptr || GetWindowTextLengthW(hwnd) <= 0) return TRUE;
+
+    RECT rect{};
+    if (!GetWindowRect(hwnd, &rect)) return TRUE;
+    const long long area = static_cast<long long>(rect.right - rect.left) *
+                           static_cast<long long>(rect.bottom - rect.top);
+    if (area > search->area) {
+        search->area = area;
+        search->window = hwnd;
+    }
+    return TRUE;
+}
+
+bool ContainsInsensitive(const std::wstring& text, const wchar_t* token) {
+    const size_t token_length = token ? std::wcslen(token) : 0;
+    if (token_length == 0 || text.size() < token_length) return false;
+    for (size_t i = 0; i + token_length <= text.size(); ++i) {
+        size_t j = 0;
+        for (; j < token_length; ++j) {
+            if (std::towlower(text[i + j]) != std::towlower(token[j])) break;
+        }
+        if (j == token_length) return true;
+    }
+    return false;
+}
+
+int ChatInputScore(const std::wstring& name, const std::wstring& automation_id) {
+    const wchar_t* strong[] = {
+        L"聊天输入", L"输入聊天", L"消息输入", L"输入消息",
+        L"chatinput", L"chat_input", L"messageinput", L"message_input"
+    };
+    const wchar_t* weak[] = {
+        L"聊天", L"消息", L"chat", L"message", L"input", L"输入"
+    };
+    for (const wchar_t* token : strong) {
+        if (ContainsInsensitive(name, token) || ContainsInsensitive(automation_id, token)) return 100;
+    }
+    int score = 0;
+    for (const wchar_t* token : weak) {
+        if (ContainsInsensitive(name, token)) score += 20;
+        if (ContainsInsensitive(automation_id, token)) score += 10;
+    }
+    return score;
+}
+
+void SetSendError(char* error, size_t error_size, const char* message) {
+    if (error && error_size) std::snprintf(error, error_size, "%s", message ? message : "unknown error");
+}
+
+bool SendChatMessageUtf8(const char* message, char* error, size_t error_size) {
+    if (!message || !message[0]) {
+        SetSendError(error, error_size, "empty chat message");
+        return false;
+    }
+    if (!g_bot.cfg.chat_enabled) {
+        SetSendError(error, error_size, "chat sending is disabled in yy_bot.ini");
+        return false;
+    }
+
+    const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, message, -1, nullptr, 0);
+    if (required <= 1) {
+        SetSendError(error, error_size, "message is not valid UTF-8");
+        return false;
+    }
+    std::wstring wide_message(static_cast<size_t>(required), L'\0');
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, message, -1,
+                             &wide_message[0], required)) {
+        SetSendError(error, error_size, "UTF-8 conversion failed");
+        return false;
+    }
+    wide_message.resize(static_cast<size_t>(required - 1));
+
+    const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitialize_com = (com_result == S_OK || com_result == S_FALSE);
+    if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "COM initialization failed: 0x%08lX",
+                      static_cast<unsigned long>(com_result));
+        SetSendError(error, error_size, detail);
+        return false;
+    }
+
+    bool sent = false;
+    IUIAutomation* automation = nullptr;
+    IUIAutomationElement* root = nullptr;
+    IUIAutomationCondition* condition = nullptr;
+    IUIAutomationElementArray* elements = nullptr;
+    IUIAutomationElement* chosen = nullptr;
+    IUIAutomationValuePattern* chosen_value = nullptr;
+
+    MainWindowSearch search{ GetCurrentProcessId(), nullptr, 0 };
+    EnumWindows(FindMainWindowForPid, reinterpret_cast<LPARAM>(&search));
+    if (!search.window) {
+        SetSendError(error, error_size, "YY main window was not found");
+        goto cleanup;
+    }
+
+    ShowWindow(search.window, SW_RESTORE);
+    SetForegroundWindow(search.window);
+    Sleep(120);
+
+    {
+        const HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                             IID_IUIAutomation,
+                                             reinterpret_cast<void**>(&automation));
+        if (FAILED(hr) || !automation) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "UI Automation unavailable: 0x%08lX",
+                          static_cast<unsigned long>(hr));
+            SetSendError(error, error_size, detail);
+            goto cleanup;
+        }
+    }
+    {
+        const HRESULT hr = automation->ElementFromHandle(search.window, &root);
+        if (FAILED(hr) || !root) {
+            SetSendError(error, error_size, "cannot inspect YY window accessibility tree");
+            goto cleanup;
+        }
+    }
+    {
+        VARIANT control_type;
+        VariantInit(&control_type);
+        V_VT(&control_type) = VT_I4;
+        V_I4(&control_type) = UIA_EditControlTypeId;
+        const HRESULT hr = automation->CreatePropertyCondition(
+            UIA_ControlTypePropertyId, control_type, &condition);
+        VariantClear(&control_type);
+        if (FAILED(hr) || !condition) {
+            SetSendError(error, error_size, "cannot create UI Automation edit-control query");
+            goto cleanup;
+        }
+    }
+    {
+        const HRESULT hr = root->FindAll(TreeScope_Subtree, condition, &elements);
+        if (FAILED(hr) || !elements) {
+            SetSendError(error, error_size, "cannot enumerate YY text input controls");
+            goto cleanup;
+        }
+    }
+
+    {
+        int count = 0;
+        int best_score = 0;
+        bool ambiguous = false;
+        elements->get_Length(&count);
+        for (int i = 0; i < count; ++i) {
+            IUIAutomationElement* element = nullptr;
+            if (FAILED(elements->GetElement(i, &element)) || !element) continue;
+
+            BOOL enabled = FALSE;
+            BOOL focusable = FALSE;
+            element->get_CurrentIsEnabled(&enabled);
+            element->get_CurrentIsKeyboardFocusable(&focusable);
+
+            BSTR name = nullptr;
+            BSTR automation_id = nullptr;
+            element->get_CurrentName(&name);
+            element->get_CurrentAutomationId(&automation_id);
+            const std::wstring name_text = name ? name : L"";
+            const std::wstring id_text = automation_id ? automation_id : L"";
+            if (name) SysFreeString(name);
+            if (automation_id) SysFreeString(automation_id);
+
+            const int score = (enabled && focusable) ? ChatInputScore(name_text, id_text) : 0;
+            if (score > 0) {
+                IUnknown* unknown_pattern = nullptr;
+                IUIAutomationValuePattern* value_pattern = nullptr;
+                if (SUCCEEDED(element->GetCurrentPattern(UIA_ValuePatternId, &unknown_pattern)) &&
+                    unknown_pattern) {
+                    unknown_pattern->QueryInterface(IID_IUIAutomationValuePattern,
+                                                    reinterpret_cast<void**>(&value_pattern));
+                    unknown_pattern->Release();
+                }
+                if (value_pattern) {
+                    if (score > best_score) {
+                        if (chosen) chosen->Release();
+                        if (chosen_value) chosen_value->Release();
+                        chosen = element;
+                        chosen_value = value_pattern;
+                        element->AddRef();
+                        best_score = score;
+                        ambiguous = false;
+                    } else if (score == best_score) {
+                        ambiguous = true;
+                        value_pattern->Release();
+                    } else {
+                        value_pattern->Release();
+                    }
+                }
+            }
+            element->Release();
+        }
+
+        if (!chosen) {
+            char detail[128];
+            std::snprintf(detail, sizeof(detail),
+                          "no accessible YY chat input found (edit controls=%d); nothing was sent", count);
+            SetSendError(error, error_size, detail);
+            goto cleanup;
+        }
+        if (ambiguous) {
+            SetSendError(error, error_size,
+                         "multiple chat input candidates found; refusing to send to an uncertain control");
+            goto cleanup;
+        }
+    }
+
+    {
+        BSTR current_value = nullptr;
+        const HRESULT value_result = chosen_value->get_CurrentValue(&current_value);
+        if (FAILED(value_result)) {
+            SetSendError(error, error_size, "cannot verify whether YY chat input is empty");
+            goto cleanup;
+        }
+        const bool has_text = current_value && SysStringLen(current_value) != 0;
+        if (current_value) SysFreeString(current_value);
+        if (has_text) {
+            SetSendError(error, error_size,
+                         "YY chat input already contains text; refusing to overwrite user text");
+            goto cleanup;
+        }
+
+        if (FAILED(chosen->SetFocus())) {
+            SetSendError(error, error_size, "cannot focus YY chat input");
+            goto cleanup;
+        }
+        Sleep(100);
+
+        DWORD foreground_pid = 0;
+        const HWND foreground = GetForegroundWindow();
+        if (foreground) GetWindowThreadProcessId(foreground, &foreground_pid);
+        if (foreground_pid != GetCurrentProcessId()) {
+            SetSendError(error, error_size, "YY is not foreground; message was not sent");
+            goto cleanup;
+        }
+
+        IUIAutomationElement* focused = nullptr;
+        BOOL same_element = FALSE;
+        if (SUCCEEDED(automation->GetFocusedElement(&focused)) && focused) {
+            automation->CompareElements(chosen, focused, &same_element);
+            focused->Release();
+        }
+        if (!same_element) {
+            SetSendError(error, error_size,
+                         "keyboard focus is not on the selected YY chat input; message was not sent");
+            goto cleanup;
+        }
+
+        const HRESULT set_result = chosen_value->SetValue(wide_message.c_str());
+        if (FAILED(set_result)) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "setting YY chat text failed: 0x%08lX",
+                          static_cast<unsigned long>(set_result));
+            SetSendError(error, error_size, detail);
+            goto cleanup;
+        }
+
+        INPUT enter[2]{};
+        enter[0].type = INPUT_KEYBOARD;
+        enter[0].ki.wVk = VK_RETURN;
+        enter[1] = enter[0];
+        enter[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        if (SendInput(2, enter, sizeof(INPUT)) != 2) {
+            SetSendError(error, error_size,
+                         "text was placed in the chat input, but Enter could not be sent");
+            goto cleanup;
+        }
+        sent = true;
+    }
+
+cleanup:
+    if (chosen_value) chosen_value->Release();
+    if (chosen) chosen->Release();
+    if (elements) elements->Release();
+    if (condition) condition->Release();
+    if (root) root->Release();
+    if (automation) automation->Release();
+    if (uninitialize_com) CoUninitialize();
+    return sent;
 }
 
 void FormatWelcome(const char* uid, const char* nick, const char* tpl, char* out, size_t out_sz) {
@@ -252,9 +558,8 @@ void EnqueueWelcome(const char* uid, const char* nick, bool bypass_cooldown) {
     WelcomeEvent& ev = g_bot.queue[g_bot.q_tail];
     SafeCopy(ev.uid, sizeof(ev.uid), uid);
     SafeCopy(ev.nick, sizeof(ev.nick), (nick && nick[0]) ? nick : uid);
-    char text[kMsgMaxLen];
-    FormatWelcome(ev.uid, ev.nick, g_bot.cfg.welcome_tpl, text, sizeof(text));
-    std::snprintf(ev.formatted, sizeof(ev.formatted), "WELCOME|%s|%s|%s", ev.uid, ev.nick, text);
+    FormatWelcome(ev.uid, ev.nick, g_bot.cfg.welcome_tpl, ev.message, sizeof(ev.message));
+    std::snprintf(ev.formatted, sizeof(ev.formatted), "WELCOME|%s|%s|%s", ev.uid, ev.nick, ev.message);
     ev.tick = now;
 
     g_bot.q_tail = (g_bot.q_tail + 1) % kQueueCapacity;
@@ -339,6 +644,9 @@ void LoadConfig() {
     g_bot.cfg.dedup_ttl_ms  = static_cast<ULONGLONG>(GetPrivateProfileIntA("bot", "dedup_ttl_sec", 3600, "yy_bot.ini")) * 1000ULL;
     g_bot.cfg.gc_interval_ms= static_cast<ULONGLONG>(GetPrivateProfileIntA("bot", "gc_interval_sec", 15, "yy_bot.ini")) * 1000ULL;
     g_bot.cfg.dry_run       = GetPrivateProfileIntA("hook", "dry_run", 1, "yy_bot.ini") != 0;
+    g_bot.cfg.chat_enabled  = GetPrivateProfileIntA("chat", "enabled", 1, "yy_bot.ini") != 0;
+    g_bot.cfg.send_startup_message = GetPrivateProfileIntA("chat", "send_startup_message", 1, "yy_bot.ini") != 0;
+    g_bot.cfg.send_welcome_messages = GetPrivateProfileIntA("chat", "send_welcome_messages", 1, "yy_bot.ini") != 0;
 
     GetPrivateProfileStringW(L"hook", L"target_module", L"", g_bot.cfg.target_module, 128, g_bot.cfg_path);
     GetPrivateProfileStringA("hook", "pattern", "", g_bot.cfg.pattern, sizeof(g_bot.cfg.pattern), "yy_bot.ini");
@@ -353,6 +661,9 @@ void LoadConfig() {
         g_bot.cfg.dedup_ttl_ms   = static_cast<ULONGLONG>(GetPrivateProfileIntA("bot", "dedup_ttl_sec", static_cast<int>(g_bot.cfg.dedup_ttl_ms / 1000ULL), cfg_utf8)) * 1000ULL;
         g_bot.cfg.gc_interval_ms = static_cast<ULONGLONG>(GetPrivateProfileIntA("bot", "gc_interval_sec", static_cast<int>(g_bot.cfg.gc_interval_ms / 1000ULL), cfg_utf8)) * 1000ULL;
         g_bot.cfg.dry_run        = GetPrivateProfileIntA("hook", "dry_run", g_bot.cfg.dry_run ? 1 : 0, cfg_utf8) != 0;
+        g_bot.cfg.chat_enabled = GetPrivateProfileIntA("chat", "enabled", g_bot.cfg.chat_enabled ? 1 : 0, cfg_utf8) != 0;
+        g_bot.cfg.send_startup_message = GetPrivateProfileIntA("chat", "send_startup_message", g_bot.cfg.send_startup_message ? 1 : 0, cfg_utf8) != 0;
+        g_bot.cfg.send_welcome_messages = GetPrivateProfileIntA("chat", "send_welcome_messages", g_bot.cfg.send_welcome_messages ? 1 : 0, cfg_utf8) != 0;
         GetPrivateProfileStringA("hook", "pattern", g_bot.cfg.pattern, g_bot.cfg.pattern, sizeof(g_bot.cfg.pattern), cfg_utf8);
         GetPrivateProfileStringA("bot", "welcome_template", g_bot.cfg.welcome_tpl, g_bot.cfg.welcome_tpl, sizeof(g_bot.cfg.welcome_tpl), cfg_utf8);
     }
@@ -387,12 +698,14 @@ void HandleControlLine(HANDLE hPipe, const char* cmd) {
         char buf[320];
         std::snprintf(
             buf, sizeof(buf),
-            "STATS|hooks=%llu/%llu|enq=%llu|drop=%llu|emit=%llu|gc=%llu(%llu)|seh=%llu|q=%zu|dedup=%zu|dry=%d\n",
+            "STATS|hooks=%llu/%llu|enq=%llu|drop=%llu|emit=%llu|tx=%llu|txfail=%llu|gc=%llu(%llu)|seh=%llu|q=%zu|dedup=%zu|dry=%d\n",
             static_cast<unsigned long long>(g_bot.hooks_enabled.load()),
             static_cast<unsigned long long>(g_bot.hooks_installed.load()),
             static_cast<unsigned long long>(g_bot.events_enqueued.load()),
             static_cast<unsigned long long>(g_bot.events_dropped.load()),
             static_cast<unsigned long long>(g_bot.welcomes_emitted.load()),
+            static_cast<unsigned long long>(g_bot.chat_sent.load()),
+            static_cast<unsigned long long>(g_bot.chat_failed.load()),
             static_cast<unsigned long long>(g_bot.gc_runs.load()),
             static_cast<unsigned long long>(g_bot.gc_evicted.load()),
             static_cast<unsigned long long>(g_bot.seh_caught.load()),
@@ -441,8 +754,20 @@ DWORD WINAPI PipeServerThread(LPVOID) {
                     if (n > 0) {
                         if (!WriteFile(hPipe, line, static_cast<DWORD>(n), &written, nullptr)) goto pipe_done;
                     }
-                    AppendLog("WELCOME", ev.formatted);
-                    g_bot.welcomes_emitted.fetch_add(1, std::memory_order_relaxed);
+                    AppendLog("WELCOME_EVENT", ev.formatted);
+                    if (g_bot.cfg.send_welcome_messages) {
+                        char send_error[192]{};
+                        if (SendChatMessageUtf8(ev.message, send_error, sizeof(send_error))) {
+                            g_bot.chat_sent.fetch_add(1, std::memory_order_relaxed);
+                            g_bot.welcomes_emitted.fetch_add(1, std::memory_order_relaxed);
+                            AppendLog("WELCOME_SENT", ev.message);
+                        } else {
+                            g_bot.chat_failed.fetch_add(1, std::memory_order_relaxed);
+                            AppendLog("WELCOME_SEND_FAIL", send_error);
+                        }
+                    } else {
+                        AppendLog("WELCOME_SKIPPED", "send_welcome_messages=0");
+                    }
                 }
 
                 DWORD avail = 0;
@@ -470,7 +795,7 @@ void InstallConfiguredHook() {
     }
 
     if (g_bot.cfg.dry_run || g_bot.cfg.pattern[0] == '\0') {
-        AppendLog("WARN", "Running in DRY_RUN mode (no target pattern configured)");
+        AppendLog("WARN", "Join hook inactive: dry_run=1 or no target pattern configured; startup chat sender remains available");
         return;
     }
 
@@ -508,7 +833,26 @@ DWORD WINAPI WorkerThread(LPVOID) {
     InstallConfiguredHook();
 
     g_bot.pipe_thread = CreateThread(nullptr, 0, PipeServerThread, nullptr, 0, nullptr);
-    EnqueueWelcome("10001", "自检访客", true);
+
+    if (g_bot.cfg.chat_enabled && g_bot.cfg.send_startup_message) {
+        const char* startup_message = u8"YY机器人已成功启动！";
+        char send_error[192]{};
+        bool sent = false;
+        for (int attempt = 0; attempt < 10 && g_bot.running.load(std::memory_order_acquire); ++attempt) {
+            if (SendChatMessageUtf8(startup_message, send_error, sizeof(send_error))) {
+                sent = true;
+                break;
+            }
+            if (attempt != 9) Sleep(700);
+        }
+        if (sent) {
+            g_bot.chat_sent.fetch_add(1, std::memory_order_relaxed);
+            AppendLog("CHAT_TX", startup_message);
+        } else {
+            g_bot.chat_failed.fetch_add(1, std::memory_order_relaxed);
+            AppendLog("CHAT_TX_FAIL", send_error);
+        }
+    }
 
     while (g_bot.running.load(std::memory_order_acquire)) {
         const ULONGLONG now = GetTickCount64();
@@ -555,6 +899,8 @@ extern "C" __declspec(dllexport) void YYBot_GetStats(BotStats* out) {
     out->gc_runs          = g_bot.gc_runs.load(std::memory_order_relaxed);
     out->gc_evicted       = g_bot.gc_evicted.load(std::memory_order_relaxed);
     out->seh_caught       = g_bot.seh_caught.load(std::memory_order_relaxed);
+    out->chat_sent        = g_bot.chat_sent.load(std::memory_order_relaxed);
+    out->chat_failed      = g_bot.chat_failed.load(std::memory_order_relaxed);
     out->dry_run          = g_bot.cfg.dry_run ? 1u : 0u;
     out->reserved         = 0;
 
@@ -579,6 +925,15 @@ extern "C" __declspec(dllexport) void YYBot_SetPaused(int paused) {
     g_bot.paused.store(paused != 0, std::memory_order_release);
 }
 
+// The loader calls this remotely before FreeLibrary, outside the loader lock.
+extern "C" __declspec(dllexport) DWORD WINAPI YYBot_StopAndWait(LPVOID timeout_parameter) {
+    g_bot.running.store(false, std::memory_order_release);
+    if (!g_bot.worker_thread) return 1u;
+    DWORD timeout = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(timeout_parameter));
+    if (timeout == 0) timeout = 8000;
+    return WaitForSingleObject(g_bot.worker_thread, timeout) == WAIT_OBJECT_0 ? 1u : 0u;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     switch (reason) {
     case DLL_PROCESS_ATTACH: {
@@ -600,8 +955,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     }
     case DLL_PROCESS_DETACH: {
         g_bot.running.store(false, std::memory_order_release);
-        if (g_bot.worker_thread) {
-            WaitForSingleObject(g_bot.worker_thread, 4000);
+        // YYBot_StopAndWait must finish the worker before FreeLibrary.
+        // Never wait for a worker while the Windows loader lock is held.
+        if (g_bot.worker_thread && WaitForSingleObject(g_bot.worker_thread, 0) == WAIT_OBJECT_0) {
             CloseHandle(g_bot.worker_thread);
             g_bot.worker_thread = nullptr;
         }
