@@ -70,7 +70,11 @@ bool InjectDll(DWORD pid, const wchar_t* dll_path) {
         return false;
     }
     if (!IsTarget64Bit(hProc)) {
+        #ifdef _WIN64
         std::fwprintf(stderr, L"[ERR] Target process is not x64\n");
+#else
+        std::fwprintf(stderr, L"[ERR] Target process is not x86 (WOW64)\n");
+#endif
         CloseHandle(hProc);
         return false;
     }
@@ -147,6 +151,23 @@ bool UnloadDll(DWORD pid, const wchar_t* dll_path) {
         std::fwprintf(stderr, L"[WARN] Injected DLL module not found; it may already be unloaded.\n");
         return false;
     }
+
+    // Resolve the exported stop routine's RVA from a local image mapping.
+    HMODULE local_image = LoadLibraryExW(dll_path, nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!local_image) {
+        std::fwprintf(stderr, L"[ERR] Cannot map local DLL image for stop routine: %lu\n", GetLastError());
+        return false;
+    }
+    FARPROC local_stop = GetProcAddress(local_image, "YYBot_StopAndWait");
+    if (!local_stop) {
+        std::fwprintf(stderr, L"[ERR] DLL has no YYBot_StopAndWait export; refusing unsafe unload.\n");
+        FreeLibrary(local_image);
+        return false;
+    }
+    const uintptr_t stop_rva = reinterpret_cast<uintptr_t>(local_stop) -
+                               reinterpret_cast<uintptr_t>(local_image);
+    FreeLibrary(local_image);
+
     HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
                                  PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
                                  FALSE, pid);
@@ -154,27 +175,56 @@ bool UnloadDll(DWORD pid, const wchar_t* dll_path) {
         std::fwprintf(stderr, L"[ERR] Cannot open target for DLL unload: %lu\n", GetLastError());
         return false;
     }
+
+    auto remote_stop = reinterpret_cast<LPTHREAD_START_ROUTINE>(module + stop_rva);
+    HANDLE stop_thread = CreateRemoteThread(process, nullptr, 0, remote_stop,
+                                            reinterpret_cast<void*>(static_cast<ULONG_PTR>(8000)),
+                                            0, nullptr);
+    if (!stop_thread) {
+        std::fwprintf(stderr, L"[ERR] CreateRemoteThread(YYBot_StopAndWait) failed: %lu\n", GetLastError());
+        CloseHandle(process);
+        return false;
+    }
+    const DWORD stop_wait = WaitForSingleObject(stop_thread, 10000);
+    DWORD stop_result = 0;
+    const bool stopped = stop_wait == WAIT_OBJECT_0 &&
+                         GetExitCodeThread(stop_thread, &stop_result) && stop_result == 1;
+    CloseHandle(stop_thread);
+    if (!stopped) {
+        std::fwprintf(stderr, L"[ERR] DLL worker did not stop safely (wait=%lu, error=%lu); keeping DLL loaded.\n",
+                      stop_wait, GetLastError());
+        CloseHandle(process);
+        return false;
+    }
+
     HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
-    auto free_library = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(kernel, "FreeLibrary"));
-    HANDLE thread = CreateRemoteThread(process, nullptr, 0, free_library,
-                                       reinterpret_cast<void*>(module), 0, nullptr);
-    if (!thread) {
+    FARPROC free_proc = kernel ? GetProcAddress(kernel, "FreeLibrary") : nullptr;
+    if (!free_proc) {
+        std::fwprintf(stderr, L"[ERR] Cannot resolve kernel32!FreeLibrary.\n");
+        CloseHandle(process);
+        return false;
+    }
+    HANDLE free_thread = CreateRemoteThread(process, nullptr, 0,
+        reinterpret_cast<LPTHREAD_START_ROUTINE>(free_proc),
+        reinterpret_cast<void*>(module), 0, nullptr);
+    if (!free_thread) {
         std::fwprintf(stderr, L"[ERR] CreateRemoteThread(FreeLibrary) failed: %lu\n", GetLastError());
         CloseHandle(process);
         return false;
     }
-    const DWORD wait = WaitForSingleObject(thread, 10000);
+
+    const DWORD wait = WaitForSingleObject(free_thread, 10000);
     DWORD result = 0;
-    const bool unloaded = wait == WAIT_OBJECT_0 && GetExitCodeThread(thread, &result) && result != 0;
+    const bool unloaded = wait == WAIT_OBJECT_0 &&
+                          GetExitCodeThread(free_thread, &result) && result != 0;
     if (!unloaded) {
         std::fwprintf(stderr, L"[ERR] DLL unload did not complete (wait=%lu, error=%lu).\n",
                       wait, GetLastError());
     }
-    CloseHandle(thread);
+    CloseHandle(free_thread);
     CloseHandle(process);
     return unloaded;
 }
-
 DWORD WINAPI ReaderThread(LPVOID) {
     char buf[512];
     while (g_running.load(std::memory_order_acquire)) {
@@ -250,7 +300,9 @@ int wmain(int argc, wchar_t** argv) {
             std::fwprintf(stderr, L"[ERR] DLL not found: %ls\n", dll_path);
             return 3;
         }
+        AllowSetForegroundWindow(pid);
         if (!InjectDll(pid, full_dll)) return 4;
+        injected_here = true;
         std::wprintf(L"[OK] Injected into PID %lu\n", pid);
     }
 
