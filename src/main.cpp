@@ -9,11 +9,10 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
-#include <string>
-#include <cwctype>
-#include <ole2.h>
-#include <UIAutomation.h>
-#include <oleauto.h>
+#include <tlhelp32.h>
+#include <vector>
+#include <cctype>
+#include <winver.h>
 
 #include "MinHook.h"
 
@@ -157,64 +156,146 @@ void AppendLog(const char* level, const char* msg) {
 }
 
 
-struct MainWindowSearch {
-    DWORD pid;
-    HWND window;
-    long long area;
-};
 
-BOOL CALLBACK FindMainWindowForPid(HWND hwnd, LPARAM parameter) {
-    auto* search = reinterpret_cast<MainWindowSearch*>(parameter);
-    DWORD owner_pid = 0;
-    GetWindowThreadProcessId(hwnd, &owner_pid);
-    if (owner_pid != search->pid || !IsWindowVisible(hwnd) ||
-        GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
-
-    RECT rect{};
-    if (!GetWindowRect(hwnd, &rect)) return TRUE;
-    const long long area = static_cast<long long>(rect.right - rect.left) *
-                           static_cast<long long>(rect.bottom - rect.top);
-    if (area > search->area) {
-        search->area = area;
-        search->window = hwnd;
+void SetSendError(char* error, size_t error_size, const char* message) {
+    if (error && error_size) {
+        std::snprintf(error, error_size, "%s", message ? message : "unknown error");
     }
-    return TRUE;
 }
 
-bool ContainsInsensitive(const std::wstring& text, const wchar_t* token) {
-    const size_t token_length = token ? std::wcslen(token) : 0;
-    if (token_length == 0 || text.size() < token_length) return false;
-    for (size_t i = 0; i + token_length <= text.size(); ++i) {
-        size_t j = 0;
-        for (; j < token_length; ++j) {
-            if (std::towlower(text[i + j]) != std::towlower(token[j])) break;
-        }
-        if (j == token_length) return true;
+bool IsImageRangeValid(size_t image_size, DWORD rva, size_t length) {
+    return static_cast<size_t>(rva) <= image_size &&
+           length <= image_size - static_cast<size_t>(rva);
+}
+
+bool ContainsTokenInsensitive(const char* text, const char* token) {
+    if (!text || !token || !*token) return false;
+    const size_t n = std::strlen(token);
+    for (const char* p = text; *p; ++p) {
+        size_t i = 0;
+        while (i < n && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+               std::tolower(static_cast<unsigned char>(token[i]))) ++i;
+        if (i == n) return true;
     }
     return false;
 }
 
-int ChatInputScore(const std::wstring& name, const std::wstring& automation_id) {
-    const wchar_t* strong[] = {
-        L"聊天输入", L"输入聊天", L"消息输入", L"输入消息",
-        L"chatinput", L"chat_input", L"messageinput", L"message_input"
-    };
-    const wchar_t* weak[] = {
-        L"聊天", L"消息", L"chat", L"message", L"input", L"输入"
-    };
-    for (const wchar_t* token : strong) {
-        if (ContainsInsensitive(name, token) || ContainsInsensitive(automation_id, token)) return 100;
+void InspectModuleExports(const MODULEENTRY32W& module) {
+    const BYTE* base = reinterpret_cast<const BYTE*>(module.modBaseAddr);
+    const size_t image_size = static_cast<size_t>(module.modBaseSize);
+    if (!base || image_size < sizeof(IMAGE_DOS_HEADER)) return;
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return;
+    const size_t nt_offset = static_cast<size_t>(dos->e_lfanew);
+    if (!IsImageRangeValid(image_size, static_cast<DWORD>(nt_offset), sizeof(IMAGE_NT_HEADERS))) return;
+
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + nt_offset);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    const auto& directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!directory.VirtualAddress || directory.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+        !IsImageRangeValid(image_size, directory.VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY))) return;
+
+    const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
+        base + directory.VirtualAddress);
+    if (exports->NumberOfNames == 0 || exports->NumberOfNames > 200000) return;
+
+    const size_t names_bytes = static_cast<size_t>(exports->NumberOfNames) * sizeof(DWORD);
+    if (!IsImageRangeValid(image_size, exports->AddressOfNames, names_bytes)) return;
+    const auto* name_rvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
+
+    unsigned logged = 0;
+    for (DWORD i = 0; i < exports->NumberOfNames && logged < 128; ++i) {
+        const DWORD name_rva = name_rvas[i];
+        if (!IsImageRangeValid(image_size, name_rva, 1)) continue;
+
+        const char* raw_name = reinterpret_cast<const char*>(base + name_rva);
+        const size_t available = (std::min)(static_cast<size_t>(128),
+                                            image_size - static_cast<size_t>(name_rva));
+        const void* terminator = std::memchr(raw_name, '\0', available);
+        if (!terminator) continue;
+
+        char name[128]{};
+        const size_t length = static_cast<const char*>(terminator) - raw_name;
+        if (length == 0 || length >= sizeof(name)) continue;
+        std::memcpy(name, raw_name, length);
+
+        if (ContainsTokenInsensitive(name, "chat") ||
+            ContainsTokenInsensitive(name, "message") ||
+            ContainsTokenInsensitive(name, "send") ||
+            ContainsTokenInsensitive(name, "room") ||
+            ContainsTokenInsensitive(name, "talk") ||
+            ContainsTokenInsensitive(name, "im") ||
+            ContainsTokenInsensitive(name, "msg")) {
+            char line[320];
+            std::snprintf(line, sizeof(line), "module=%ls | export=%s | rva=0x%08lX",
+                          module.szModule, name, name_rva);
+            AppendLog("EXPORT_CANDIDATE", line);
+            ++logged;
+        }
     }
-    int score = 0;
-    for (const wchar_t* token : weak) {
-        if (ContainsInsensitive(name, token)) score += 20;
-        if (ContainsInsensitive(automation_id, token)) score += 10;
-    }
-    return score;
 }
 
-void SetSendError(char* error, size_t error_size, const char* message) {
-    if (error && error_size) std::snprintf(error, error_size, "%s", message ? message : "unknown error");
+void LogModuleVersion(const MODULEENTRY32W& module) {
+    wchar_t version[64] = L"unknown";
+    DWORD ignored = 0;
+    const DWORD info_size = GetFileVersionInfoSizeW(module.szExePath, &ignored);
+    if (info_size > 0 && info_size <= 16 * 1024 * 1024) {
+        std::vector<BYTE> data(info_size);
+        if (GetFileVersionInfoW(module.szExePath, 0, info_size, data.data())) {
+            VS_FIXEDFILEINFO* fixed = nullptr;
+            UINT fixed_size = 0;
+            if (VerQueryValueW(data.data(), L"\\",
+                               reinterpret_cast<void**>(&fixed), &fixed_size) &&
+                fixed && fixed_size >= sizeof(VS_FIXEDFILEINFO)) {
+                _snwprintf_s(version, _countof(version), _TRUNCATE, L"%u.%u.%u.%u",
+                    HIWORD(fixed->dwFileVersionMS), LOWORD(fixed->dwFileVersionMS),
+                    HIWORD(fixed->dwFileVersionLS), LOWORD(fixed->dwFileVersionLS));
+            }
+        }
+    }
+
+    char path_utf8[384]{};
+    WideCharToMultiByte(CP_UTF8, 0, module.szExePath, -1,
+                        path_utf8, sizeof(path_utf8), nullptr, nullptr);
+    char line[640]{};
+    std::snprintf(line, sizeof(line),
+                  "name=%ls | version=%ls | base=%p | image_size=%lu | path=%s",
+                  module.szModule, version, module.modBaseAddr,
+                  module.modBaseSize, path_utf8);
+    AppendLog(_wcsicmp(module.szModule, L"YY.exe") == 0 ? "YY_VERSION" : "MODULE", line);
+    InspectModuleExports(module);
+}
+
+void DiscoverClientModules() {
+    AppendLog("INFO", "In-process backend selected; foreground window and keyboard simulation are disabled");
+    HANDLE snapshot = CreateToolhelp32Snapshot(
+        TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        char error[96];
+        std::snprintf(error, sizeof(error),
+                      "cannot enumerate loaded modules: Win32 error %lu", GetLastError());
+        AppendLog("ERR", error);
+        return;
+    }
+
+    MODULEENTRY32W module{};
+    module.dwSize = sizeof(module);
+    unsigned count = 0;
+    if (Module32FirstW(snapshot, &module)) {
+        do {
+            LogModuleVersion(module);
+            ++count;
+        } while (Module32NextW(snapshot, &module));
+    }
+    CloseHandle(snapshot);
+
+    char summary[128];
+    std::snprintf(summary, sizeof(summary),
+                  "loaded_modules=%u | expected_yy_version=9.60.0.0",
+                  count);
+    AppendLog("MODULE_SCAN_DONE", summary);
 }
 
 bool SendChatMessageUtf8(const char* message, char* error, size_t error_size) {
@@ -227,252 +308,11 @@ bool SendChatMessageUtf8(const char* message, char* error, size_t error_size) {
         return false;
     }
 
-    const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, message, -1, nullptr, 0);
-    if (required <= 1) {
-        SetSendError(error, error_size, "message is not valid UTF-8");
-        return false;
-    }
-    std::wstring wide_message(static_cast<size_t>(required), L'\0');
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, message, -1,
-                             &wide_message[0], required)) {
-        SetSendError(error, error_size, "UTF-8 conversion failed");
-        return false;
-    }
-    wide_message.resize(static_cast<size_t>(required - 1));
-
-    const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool uninitialize_com = (com_result == S_OK || com_result == S_FALSE);
-    if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
-        char detail[96];
-        std::snprintf(detail, sizeof(detail), "COM initialization failed: 0x%08lX",
-                      static_cast<unsigned long>(com_result));
-        SetSendError(error, error_size, detail);
-        return false;
-    }
-
-    bool sent = false;
-    IUIAutomation* automation = nullptr;
-    IUIAutomationElement* root = nullptr;
-    IUIAutomationCondition* condition = nullptr;
-    IUIAutomationElementArray* elements = nullptr;
-    IUIAutomationElement* chosen = nullptr;
-    IUIAutomationValuePattern* chosen_value = nullptr;
-
-    MainWindowSearch search{ GetCurrentProcessId(), nullptr, 0 };
-    EnumWindows(FindMainWindowForPid, reinterpret_cast<LPARAM>(&search));
-    if (!search.window) {
-        SetSendError(error, error_size, "YY main window was not found");
-        goto cleanup;
-    }
-
-    ShowWindow(search.window, SW_RESTORE);
-    SetForegroundWindow(search.window);
-    Sleep(120);
-
-    {
-        const HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                                             IID_IUIAutomation,
-                                             reinterpret_cast<void**>(&automation));
-        if (FAILED(hr) || !automation) {
-            char detail[96];
-            std::snprintf(detail, sizeof(detail), "UI Automation unavailable: 0x%08lX",
-                          static_cast<unsigned long>(hr));
-            SetSendError(error, error_size, detail);
-            goto cleanup;
-        }
-    }
-    {
-        const HRESULT hr = automation->ElementFromHandle(search.window, &root);
-        if (FAILED(hr) || !root) {
-            SetSendError(error, error_size, "cannot inspect YY window accessibility tree");
-            goto cleanup;
-        }
-    }
-    {
-        VARIANT control_type;
-        VariantInit(&control_type);
-        V_VT(&control_type) = VT_I4;
-        V_I4(&control_type) = UIA_EditControlTypeId;
-        const HRESULT hr = automation->CreatePropertyCondition(
-            UIA_ControlTypePropertyId, control_type, &condition);
-        VariantClear(&control_type);
-        if (FAILED(hr) || !condition) {
-            SetSendError(error, error_size, "cannot create UI Automation edit-control query");
-            goto cleanup;
-        }
-    }
-    {
-        const HRESULT hr = root->FindAll(TreeScope_Subtree, condition, &elements);
-        if (FAILED(hr) || !elements) {
-            SetSendError(error, error_size, "cannot enumerate YY text input controls");
-            goto cleanup;
-        }
-    }
-
-    {
-        int count = 0;
-        int best_score = 0;
-        bool ambiguous = false;
-        static std::atomic<bool> scan_logged{false};
-        const bool log_scan = !scan_logged.exchange(true, std::memory_order_acq_rel);
-        elements->get_Length(&count);
-        if (log_scan) {
-            char summary[96];
-            std::snprintf(summary, sizeof(summary), "YY UI Automation exposed %d edit controls", count);
-            AppendLog("UIA_SCAN", summary);
-        }
-        for (int i = 0; i < count; ++i) {
-            IUIAutomationElement* element = nullptr;
-            if (FAILED(elements->GetElement(i, &element)) || !element) continue;
-
-            BOOL enabled = FALSE;
-            BOOL focusable = FALSE;
-            element->get_CurrentIsEnabled(&enabled);
-            element->get_CurrentIsKeyboardFocusable(&focusable);
-
-            BSTR name = nullptr;
-            BSTR automation_id = nullptr;
-            element->get_CurrentName(&name);
-            element->get_CurrentAutomationId(&automation_id);
-            const std::wstring name_text = name ? name : L"";
-            const std::wstring id_text = automation_id ? automation_id : L"";
-            if (name) SysFreeString(name);
-            if (automation_id) SysFreeString(automation_id);
-
-            const int score = (enabled && focusable) ? ChatInputScore(name_text, id_text) : 0;
-            if (log_scan) {
-                char name_utf8[128]{};
-                char id_utf8[128]{};
-                if (!name_text.empty()) WideCharToMultiByte(CP_UTF8, 0, name_text.c_str(), -1,
-                                                             name_utf8, sizeof(name_utf8), nullptr, nullptr);
-                if (!id_text.empty()) WideCharToMultiByte(CP_UTF8, 0, id_text.c_str(), -1,
-                                                          id_utf8, sizeof(id_utf8), nullptr, nullptr);
-                char detail[320];
-                std::snprintf(detail, sizeof(detail), "name=%s | automation_id=%s | enabled=%d | focusable=%d | score=%d",
-                              name_utf8, id_utf8, enabled ? 1 : 0, focusable ? 1 : 0, score);
-                AppendLog("UIA_EDIT", detail);
-            }
-            if (score > 0) {
-                IUnknown* unknown_pattern = nullptr;
-                IUIAutomationValuePattern* value_pattern = nullptr;
-                if (SUCCEEDED(element->GetCurrentPattern(UIA_ValuePatternId, &unknown_pattern)) &&
-                    unknown_pattern) {
-                    unknown_pattern->QueryInterface(IID_IUIAutomationValuePattern,
-                                                    reinterpret_cast<void**>(&value_pattern));
-                    unknown_pattern->Release();
-                }
-                if (value_pattern) {
-                    if (score > best_score) {
-                        if (chosen) chosen->Release();
-                        if (chosen_value) chosen_value->Release();
-                        chosen = element;
-                        chosen_value = value_pattern;
-                        element->AddRef();
-                        best_score = score;
-                        ambiguous = false;
-                    } else if (score == best_score) {
-                        ambiguous = true;
-                        value_pattern->Release();
-                    } else {
-                        value_pattern->Release();
-                    }
-                }
-            }
-            element->Release();
-        }
-
-        if (!chosen) {
-            char detail[128];
-            std::snprintf(detail, sizeof(detail),
-                          "no accessible YY chat input found (edit controls=%d); nothing was sent", count);
-            SetSendError(error, error_size, detail);
-            goto cleanup;
-        }
-        if (ambiguous) {
-            SetSendError(error, error_size,
-                         "multiple chat input candidates found; refusing to send to an uncertain control");
-            goto cleanup;
-        }
-    }
-
-    {
-        BSTR current_value = nullptr;
-        const HRESULT value_result = chosen_value->get_CurrentValue(&current_value);
-        if (FAILED(value_result)) {
-            SetSendError(error, error_size, "cannot verify whether YY chat input is empty");
-            goto cleanup;
-        }
-        const bool has_text = current_value && SysStringLen(current_value) != 0;
-        if (current_value) SysFreeString(current_value);
-        if (has_text) {
-            SetSendError(error, error_size,
-                         "YY chat input already contains text; refusing to overwrite user text");
-            goto cleanup;
-        }
-
-        if (FAILED(chosen->SetFocus())) {
-            SetSendError(error, error_size, "cannot focus YY chat input");
-            goto cleanup;
-        }
-        Sleep(100);
-
-        DWORD foreground_pid = 0;
-        const HWND foreground = GetForegroundWindow();
-        if (foreground) GetWindowThreadProcessId(foreground, &foreground_pid);
-        if (foreground_pid != GetCurrentProcessId()) {
-            SetSendError(error, error_size, "YY is not foreground; message was not sent");
-            goto cleanup;
-        }
-
-        IUIAutomationElement* focused = nullptr;
-        BOOL same_element = FALSE;
-        if (SUCCEEDED(automation->GetFocusedElement(&focused)) && focused) {
-            automation->CompareElements(chosen, focused, &same_element);
-            focused->Release();
-        }
-        if (!same_element) {
-            SetSendError(error, error_size,
-                         "keyboard focus is not on the selected YY chat input; message was not sent");
-            goto cleanup;
-        }
-
-        BSTR value_to_set = SysAllocString(wide_message.c_str());
-        if (!value_to_set) {
-            SetSendError(error, error_size, "cannot allocate chat message text");
-            goto cleanup;
-        }
-        const HRESULT set_result = chosen_value->SetValue(value_to_set);
-        SysFreeString(value_to_set);
-        if (FAILED(set_result)) {
-            char detail[96];
-            std::snprintf(detail, sizeof(detail), "setting YY chat text failed: 0x%08lX",
-                          static_cast<unsigned long>(set_result));
-            SetSendError(error, error_size, detail);
-            goto cleanup;
-        }
-
-        INPUT enter[2]{};
-        enter[0].type = INPUT_KEYBOARD;
-        enter[0].ki.wVk = VK_RETURN;
-        enter[1] = enter[0];
-        enter[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        if (SendInput(2, enter, sizeof(INPUT)) != 2) {
-            SetSendError(error, error_size,
-                         "text was placed in the chat input, but Enter could not be sent");
-            goto cleanup;
-        }
-        sent = true;
-    }
-
-cleanup:
-    if (chosen_value) chosen_value->Release();
-    if (chosen) chosen->Release();
-    if (elements) elements->Release();
-    if (condition) condition->Release();
-    if (root) root->Release();
-    if (automation) automation->Release();
-    if (uninitialize_com) CoUninitialize();
-    return sent;
+    // YY 9.60.0.0's internal send routine and ABI are not identified yet.
+    // Never call a guessed address or write into an unverified client structure.
+    SetSendError(error, error_size,
+                 "YY 9.60.0.0 internal sender is unresolved; see MODULE, YY_VERSION and EXPORT_CANDIDATE log entries");
+    return false;
 }
 
 void FormatWelcome(const char* uid, const char* nick, const char* tpl, char* out, size_t out_sz) {
@@ -861,6 +701,7 @@ void InstallConfiguredHook() {
 DWORD WINAPI WorkerThread(LPVOID) {
     LoadConfig();
     AppendLog("INFO", "YY Bot Hook v1.0.0 initialized");
+    DiscoverClientModules();
     InstallConfiguredHook();
 
     g_bot.pipe_thread = CreateThread(nullptr, 0, PipeServerThread, nullptr, 0, nullptr);
@@ -869,12 +710,8 @@ DWORD WINAPI WorkerThread(LPVOID) {
         const char* startup_message = u8"YY机器人已成功启动！";
         char send_error[192]{};
         bool sent = false;
-        for (int attempt = 0; attempt < 10 && g_bot.running.load(std::memory_order_acquire); ++attempt) {
-            if (SendChatMessageUtf8(startup_message, send_error, sizeof(send_error))) {
-                sent = true;
-                break;
-            }
-            if (attempt != 9) Sleep(700);
+        if (g_bot.running.load(std::memory_order_acquire)) {
+            sent = SendChatMessageUtf8(startup_message, send_error, sizeof(send_error));
         }
         if (sent) {
             g_bot.chat_sent.fetch_add(1, std::memory_order_relaxed);
