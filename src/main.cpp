@@ -417,7 +417,13 @@ bool SendChatMessageUtf8(const char* message, char* error, size_t error_size) {
             goto cleanup;
         }
 
-        const HRESULT set_result = chosen_value->SetValue(wide_message.c_str());
+        BSTR value_to_set = SysAllocString(wide_message.c_str());
+        if (!value_to_set) {
+            SetSendError(error, error_size, "cannot allocate chat message text");
+            goto cleanup;
+        }
+        const HRESULT set_result = chosen_value->SetValue(value_to_set);
+        SysFreeString(value_to_set);
         if (FAILED(set_result)) {
             char detail[96];
             std::snprintf(detail, sizeof(detail), "setting YY chat text failed: 0x%08lX",
