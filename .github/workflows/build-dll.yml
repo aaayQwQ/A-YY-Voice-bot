@@ -68,11 +68,11 @@ jobs:
             if (-not (Test-Path -LiteralPath $f)) { throw "Missing MinHook C source: $f" }
           }
 
-          cl.exe /nologo /std:c++17 /O2 /GS /sdl /EHsc /LD `
+          cl.exe /nologo /std:c++17 /utf-8 /O2 /GS /sdl /EHsc /LD `
             /I. /Iinclude /Imh_c /Imh_c/hde `
             src/main.cpp @cSrcs `
             /Fe:bot_hook_x64.dll `
-            /link psapi.lib user32.lib advapi32.lib
+            /link psapi.lib user32.lib advapi32.lib UIAutomationCore.lib ole32.lib oleaut32.lib
           if ($LASTEXITCODE -ne 0) { throw "cl.exe failed building bot_hook_x64.dll" }
           if (-not (Test-Path -LiteralPath "bot_hook_x64.dll")) { throw "bot_hook_x64.dll was not produced" }
 
@@ -122,7 +122,7 @@ jobs:
             "mh_c/hde/hde32.c",
             "mh_c/hde/hde64.c"
           )
-          cl.exe /nologo /std:c++17 /utf-8 /O2 /GS /sdl /EHsc /LD /I. /Iinclude /Imh_c /Imh_c/hde src/main.cpp @cSrcs /Fe:bot_hook_x86.dll /link psapi.lib user32.lib advapi32.lib
+          cl.exe /nologo /std:c++17 /utf-8 /O2 /GS /sdl /EHsc /LD /I. /Iinclude /Imh_c /Imh_c/hde src/main.cpp @cSrcs /Fe:bot_hook_x86.dll /link psapi.lib user32.lib advapi32.lib UIAutomationCore.lib ole32.lib oleaut32.lib
           if ($LASTEXITCODE -ne 0) { throw "cl.exe failed building bot_hook_x86.dll" }
           cl.exe /nologo /std:c++17 /utf-8 /O2 /GS /sdl /EHsc src/loader.cpp /Fe:yy_bot_loader_x86.exe /link user32.lib advapi32.lib
           if ($LASTEXITCODE -ne 0) { throw "cl.exe failed building yy_bot_loader_x86.exe" }
