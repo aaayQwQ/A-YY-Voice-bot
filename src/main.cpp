@@ -11,6 +11,7 @@
 #include <limits>
 #include <string>
 #include <cwctype>
+#include <ole2.h>
 #include <UIAutomation.h>
 #include <oleauto.h>
 
