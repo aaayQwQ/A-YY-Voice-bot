@@ -750,25 +750,30 @@ DWORD WINAPI PipeServerThread(LPVOID) {
             while (g_bot.running.load(std::memory_order_acquire)) {
                 WelcomeEvent ev{};
                 while (PopWelcome(&ev)) {
-                    char line[kMsgMaxLen + 16];
-                    int n = std::snprintf(line, sizeof(line), "%s\n", ev.formatted);
-                    if (n > 0) {
-                        if (!WriteFile(hPipe, line, static_cast<DWORD>(n), &written, nullptr)) goto pipe_done;
-                    }
                     AppendLog("WELCOME_EVENT", ev.formatted);
+                    char status_line[640]{};
+                    int n = 0;
                     if (g_bot.cfg.send_welcome_messages) {
                         char send_error[192]{};
                         if (SendChatMessageUtf8(ev.message, send_error, sizeof(send_error))) {
                             g_bot.chat_sent.fetch_add(1, std::memory_order_relaxed);
                             g_bot.welcomes_emitted.fetch_add(1, std::memory_order_relaxed);
                             AppendLog("WELCOME_SENT", ev.message);
+                            n = std::snprintf(status_line, sizeof(status_line),
+                                              "CHAT_SENT|WELCOME|%s|%s\n", ev.nick, ev.message);
                         } else {
                             g_bot.chat_failed.fetch_add(1, std::memory_order_relaxed);
                             AppendLog("WELCOME_SEND_FAIL", send_error);
+                            n = std::snprintf(status_line, sizeof(status_line),
+                                              "CHAT_SEND_FAIL|WELCOME|%s\n", send_error);
                         }
                     } else {
                         AppendLog("WELCOME_SKIPPED", "send_welcome_messages=0");
+                        n = std::snprintf(status_line, sizeof(status_line),
+                                          "CHAT_SEND_DISABLED|WELCOME\n");
                     }
+                    if (n > 0 && !WriteFile(hPipe, status_line, static_cast<DWORD>(n),
+                                            &written, nullptr)) goto pipe_done;
                 }
 
                 DWORD avail = 0;
