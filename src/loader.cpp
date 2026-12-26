@@ -107,11 +107,11 @@ bool InjectDll(DWORD pid, const wchar_t* dll_path) {
                         GetExitCodeThread(hThread, &remote_module) &&
                         remote_module != 0;
     if (wait_result == WAIT_TIMEOUT) {
-        std::fwprintf(stderr, L"[ERR] Remote LoadLibrary timed out\\n");
+        std::fwprintf(stderr, L"[ERR] Remote LoadLibrary timed out\n");
     } else if (wait_result == WAIT_OBJECT_0 && !loaded) {
-        std::fwprintf(stderr, L"[ERR] Remote LoadLibraryW failed (thread exit code: 0)\\n");
+        std::fwprintf(stderr, L"[ERR] Remote LoadLibraryW failed (thread exit code: 0)\n");
     } else if (wait_result != WAIT_OBJECT_0) {
-        std::fwprintf(stderr, L"[ERR] Waiting for remote loader thread failed: %lu\\n", GetLastError());
+        std::fwprintf(stderr, L"[ERR] Waiting for remote loader thread failed: %lu\n", GetLastError());
     }
     CloseHandle(hThread);
     VirtualFreeEx(hProc, rem, 0, MEM_RELEASE);
@@ -144,14 +144,14 @@ uintptr_t FindRemoteModule(DWORD pid, const wchar_t* dll_path) {
 bool UnloadDll(DWORD pid, const wchar_t* dll_path) {
     const uintptr_t module = FindRemoteModule(pid, dll_path);
     if (!module) {
-        std::fwprintf(stderr, L"[WARN] Injected DLL module not found; it may already be unloaded.\\n");
+        std::fwprintf(stderr, L"[WARN] Injected DLL module not found; it may already be unloaded.\n");
         return false;
     }
     HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
                                  PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
                                  FALSE, pid);
     if (!process) {
-        std::fwprintf(stderr, L"[ERR] Cannot open target for DLL unload: %lu\\n", GetLastError());
+        std::fwprintf(stderr, L"[ERR] Cannot open target for DLL unload: %lu\n", GetLastError());
         return false;
     }
     HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
@@ -159,7 +159,7 @@ bool UnloadDll(DWORD pid, const wchar_t* dll_path) {
     HANDLE thread = CreateRemoteThread(process, nullptr, 0, free_library,
                                        reinterpret_cast<void*>(module), 0, nullptr);
     if (!thread) {
-        std::fwprintf(stderr, L"[ERR] CreateRemoteThread(FreeLibrary) failed: %lu\\n", GetLastError());
+        std::fwprintf(stderr, L"[ERR] CreateRemoteThread(FreeLibrary) failed: %lu\n", GetLastError());
         CloseHandle(process);
         return false;
     }
@@ -167,7 +167,7 @@ bool UnloadDll(DWORD pid, const wchar_t* dll_path) {
     DWORD result = 0;
     const bool unloaded = wait == WAIT_OBJECT_0 && GetExitCodeThread(thread, &result) && result != 0;
     if (!unloaded) {
-        std::fwprintf(stderr, L"[ERR] DLL unload did not complete (wait=%lu, error=%lu).\\n",
+        std::fwprintf(stderr, L"[ERR] DLL unload did not complete (wait=%lu, error=%lu).\n",
                       wait, GetLastError());
     }
     CloseHandle(thread);
@@ -275,7 +275,8 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (g_pipe == INVALID_HANDLE_VALUE) {
-        std::fwprintf(stderr, L"[ERR] Pipe connect failed: %lu\\n", pipe_error);
+        std::fwprintf(stderr, L"[ERR] Pipe connect failed: %lu\n", pipe_error);
+        if (injected_here) UnloadDll(pid, full_dll);
         return 5;
     }
 
@@ -286,7 +287,7 @@ int wmain(int argc, wchar_t** argv) {
     bool request_stop = false;
     while (g_running.load(std::memory_order_acquire)) {
         if (g_ctrl_c.exchange(false, std::memory_order_acq_rel)) {
-            std::printf("\\n[INFO] Ctrl+C received; stopping and unloading injected DLL...\\n");
+            std::printf("\n[INFO] Ctrl+C received; stopping and unloading injected DLL...\n");
             request_stop = true;
             break;
         }
@@ -300,20 +301,20 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (std::strncmp(cmd, "quit", 4) == 0) { request_stop = true; break; }
         DWORD written = 0;
-        if (std::strncmp(cmd, "stats", 5) == 0) WriteFile(g_pipe, "STATS\\n", 6, &written, nullptr);
-        else if (std::strncmp(cmd, "gc", 2) == 0) WriteFile(g_pipe, "GC\\n", 3, &written, nullptr);
-        else if (std::strncmp(cmd, "pause", 5) == 0) WriteFile(g_pipe, "PAUSE\\n", 6, &written, nullptr);
-        else if (std::strncmp(cmd, "resume", 6) == 0) WriteFile(g_pipe, "RESUME\\n", 7, &written, nullptr);
+        if (std::strncmp(cmd, "stats", 5) == 0) WriteFile(g_pipe, "STATS\n", 6, &written, nullptr);
+        else if (std::strncmp(cmd, "gc", 2) == 0) WriteFile(g_pipe, "GC\n", 3, &written, nullptr);
+        else if (std::strncmp(cmd, "pause", 5) == 0) WriteFile(g_pipe, "PAUSE\n", 6, &written, nullptr);
+        else if (std::strncmp(cmd, "resume", 6) == 0) WriteFile(g_pipe, "RESUME\n", 7, &written, nullptr);
         else if (std::strncmp(cmd, "stop", 4) == 0) { request_stop = true; break; }
         else if (std::strncmp(cmd, "test ", 5) == 0) {
             char line[300];
-            int n = std::snprintf(line, sizeof(line), "TEST %s\\n", cmd + 5);
+            int n = std::snprintf(line, sizeof(line), "TEST %s\n", cmd + 5);
             if (n > 0) WriteFile(g_pipe, line, static_cast<DWORD>(n), &written, nullptr);
         }
     }
     if (request_stop && g_pipe != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
-        WriteFile(g_pipe, "STOP\\n", 5, &written, nullptr);
+        WriteFile(g_pipe, "STOP\n", 5, &written, nullptr);
         Sleep(500);
     }
 
@@ -329,9 +330,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (injected_here && request_stop) {
         if (UnloadDll(pid, full_dll)) {
-            std::wprintf(L"[OK] Injected DLL unloaded from PID %lu\\n", pid);
+            std::wprintf(L"[OK] Injected DLL unloaded from PID %lu\n", pid);
         } else {
-            std::fwprintf(stderr, L"[WARN] DLL may remain loaded in PID %lu.\\n", pid);
+            std::fwprintf(stderr, L"[WARN] DLL may remain loaded in PID %lu.\n", pid);
         }
     }
     SetConsoleCtrlHandler(ConsoleHandler, FALSE);
