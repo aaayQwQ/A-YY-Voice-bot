@@ -399,10 +399,12 @@ void HandleControlLine(HANDLE hPipe, const char* cmd) {
             qd, used, g_bot.cfg.dry_run ? 1 : 0
         );
         send_line(buf);
-    } else if (std::strncmp(cmd, "TEST ", 5) == 0) {
+     } else if (std::strncmp(cmd, "TEST ", 5) == 0) {
         char uid[kUidMaxLen] = {};
         char nick[kNickMaxLen] = {};
-        if (std::sscanf(cmd + 5, "%63s %127[^\r\n]", uid, nick) >= 1) {
+        if (sscanf_s(cmd + 5, "%63s %127[^\r\n]",
+                     uid, static_cast<unsigned>(sizeof(uid)),
+                     nick, static_cast<unsigned>(sizeof(nick))) >= 1) {
             EnqueueWelcome(uid, nick[0] ? nick : uid, true);
             send_line("TEST|QUEUED\n");
         } else {
