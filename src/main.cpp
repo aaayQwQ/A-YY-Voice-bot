@@ -865,7 +865,14 @@ DWORD WINAPI WorkerThread(LPVOID) {
     }
 
     if (g_bot.pipe_thread) {
-        WaitForSingleObject(g_bot.pipe_thread, 2500);
+        // ConnectNamedPipe is synchronous; cancel it so shutdown also works
+        // when the loader disconnects before the server accepts a client.
+        CancelSynchronousIo(g_bot.pipe_thread);
+        const DWORD pipe_wait = WaitForSingleObject(g_bot.pipe_thread, 5000);
+        if (pipe_wait == WAIT_TIMEOUT) {
+            AppendLog("ERR", "Pipe thread is still active; waiting to keep DLL code mapped safely");
+            WaitForSingleObject(g_bot.pipe_thread, INFINITE);
+        }
         CloseHandle(g_bot.pipe_thread);
         g_bot.pipe_thread = nullptr;
     }
