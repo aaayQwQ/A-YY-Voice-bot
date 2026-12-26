@@ -1,4 +1,4 @@
-name: Build YY Bot Hook v1.0.0
+name: Build YY Bot Hook v1.0.0 (x64)
 
 on:
   workflow_dispatch:
@@ -12,16 +12,8 @@ on:
       - ".github/workflows/build-dll.yml"
 
 jobs:
-  build:
+  build-x64:
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            vc_arch: x64
-          - arch: x86
-            vc_arch: x86
 
     steps:
       - name: Checkout
@@ -36,21 +28,31 @@ jobs:
           Copy-Item "mh_src/minhook-master/include/MinHook.h" -Destination "."
           Copy-Item -Recurse "mh_src/minhook-master/src" -Destination "mh_c"
 
-      - name: Build bot_hook.dll (${{ matrix.arch }})
-        shell: cmd
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build bot_hook_x64.dll
+        shell: pwsh
         run: |
-          set "VCVARS="
-          if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
-          if not defined VCVARS if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat"
-          call "%VCVARS%" ${{ matrix.vc_arch }}
-          cl /nologo /std:c++17 /O2 /GS /sdl /EHsc /LD /I. /Imh_c /Imh_c/hde ^
-            main.cpp ^
-            mh_c/buffer.c mh_c/hook.c mh_c/trampoline.c ^
-            mh_c/hde/hde32.c mh_c/hde/hde64.c ^
-            /Fe:bot_hook_${{ matrix.arch }}.dll /link psapi.lib user32.lib advapi32.lib
+          $srcs = @(
+            "main.cpp",
+            "mh_c/buffer.c",
+            "mh_c/hook.c",
+            "mh_c/trampoline.c",
+            "mh_c/hde/hde32.c",
+            "mh_c/hde/hde64.c"
+          )
+          cl.exe /nologo /std:c++17 /O2 /GS /sdl /EHsc /LD `
+            /I. /Imh_c /Imh_c/hde `
+            @srcs `
+            /Fe:bot_hook_x64.dll `
+            /link psapi.lib user32.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: yy-bot-v1.0.0-${{ matrix.arch }}
-          path: bot_hook_${{ matrix.arch }}.dll
+          name: yy-bot-v1.0.0-x64
+          path: bot_hook_x64.dll
