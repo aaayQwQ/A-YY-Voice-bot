@@ -1,4 +1,4 @@
-name: Build YY Bot Hook v1.0.0 (x64)
+name: Build YY Bot v1.0.0 Release (x64)
 
 on:
   workflow_dispatch:
@@ -9,6 +9,8 @@ on:
       - main
     paths:
       - "src/main.cpp"
+      - "src/loader.cpp"
+      - "yy_bot.ini"
       - ".github/workflows/build-dll.yml"
 
 jobs:
@@ -19,13 +21,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Prepare MinHook and verify src/main.cpp
+      - name: Prepare MinHook and verify sources
         shell: pwsh
         run: |
-          if (-not (Test-Path "src/main.cpp")) {
-            Write-Error "src/main.cpp not found"
-            exit 1
-          }
+          if (-not (Test-Path "src/main.cpp")) { throw "src/main.cpp not found" }
+          if (-not (Test-Path "src/loader.cpp")) { throw "src/loader.cpp not found" }
 
           $url = "https://github.com/TsudaKageyu/minhook/archive/refs/heads/master.zip"
           Invoke-WebRequest -Uri $url -OutFile minhook.zip
@@ -41,7 +41,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Build bot_hook_x64.dll
+      - name: Build DLL and Loader
         shell: pwsh
         run: |
           $cSrcs = @(
@@ -51,16 +51,46 @@ jobs:
             "mh_c/hde/hde32.c",
             "mh_c/hde/hde64.c"
           )
+
           cl.exe /nologo /std:c++17 /O2 /GS /sdl /EHsc /LD `
             /I. /Iinclude /Imh_c /Imh_c/hde `
-            src/main.cpp `
-            @cSrcs `
+            src/main.cpp @cSrcs `
             /Fe:bot_hook_x64.dll `
             /link psapi.lib user32.lib advapi32.lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload Artifact
+          cl.exe /nologo /std:c++17 /O2 /GS /sdl /EHsc `
+            src/loader.cpp `
+            /Fe:yy_bot_loader_x64.exe `
+            /link user32.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Path "pkg" -Force | Out-Null
+          Copy-Item "bot_hook_x64.dll" -Destination "pkg/"
+          Copy-Item "yy_bot_loader_x64.exe" -Destination "pkg/"
+          if (Test-Path "yy_bot.ini") {
+            Copy-Item "yy_bot.ini" -Destination "pkg/"
+          } else {
+            @"
+[bot]
+cooldown_ms = 3000
+dedup_ttl_sec = 3600
+gc_interval_sec = 15
+welcome_template = 欢迎 {nick} ({uid}) 进入频道！
+
+[hook]
+dry_run = 1
+target_module =
+pattern =
+"@ | Out-File -Encoding ascii "pkg/yy_bot.ini"
+          }
+
+          Get-FileHash -Algorithm SHA256 pkg/* |
+            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
+            Out-File -Encoding ascii "pkg/SHA256SUMS.txt"
+
+      - name: Upload Release Package
         uses: actions/upload-artifact@v4
         with:
-          name: yy-bot-v1.0.0-x64
-          path: bot_hook_x64.dll
+          name: yy-bot-v1.0.0-x64-release
+          path: pkg/*
