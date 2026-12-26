@@ -106,6 +106,30 @@ jobs:
 
           Get-ChildItem -Path $pkg | Format-Table Name, Length -AutoSize
 
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Compile x86 artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cSrcs = @(
+            "mh_c/buffer.c",
+            "mh_c/hook.c",
+            "mh_c/trampoline.c",
+            "mh_c/hde/hde32.c",
+            "mh_c/hde/hde64.c"
+          )
+          cl.exe /nologo /std:c++17 /utf-8 /O2 /GS /sdl /EHsc /LD /I. /Iinclude /Imh_c /Imh_c/hde src/main.cpp @cSrcs /Fe:bot_hook_x86.dll /link psapi.lib user32.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe failed building bot_hook_x86.dll" }
+          cl.exe /nologo /std:c++17 /utf-8 /O2 /GS /sdl /EHsc src/loader.cpp /Fe:yy_bot_loader_x86.exe /link user32.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe failed building yy_bot_loader_x86.exe" }
+          Copy-Item -LiteralPath "bot_hook_x86.dll" -Destination "pkg/bot_hook_x86.dll" -Force
+          Copy-Item -LiteralPath "yy_bot_loader_x86.exe" -Destination "pkg/yy_bot_loader_x86.exe" -Force
+          $sums = Get-FileHash -Path (Join-Path "pkg" "*") -Algorithm SHA256 | Sort-Object { Split-Path $_.Path -Leaf } | ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) }
+          [System.IO.File]::WriteAllText((Join-Path "pkg" "SHA256SUMS.txt"), ($sums -join "`n") + "`n", [System.Text.ASCIIEncoding]::new())
       - name: Upload release package
         uses: actions/upload-artifact@v4
         with:
