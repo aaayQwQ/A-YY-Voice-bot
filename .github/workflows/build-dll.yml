@@ -10,6 +10,7 @@ on:
     paths:
       - "src/main.cpp"
       - "src/loader.cpp"
+      - "src/yy_bot.ini"
       - "yy_bot.ini"
       - ".github/workflows/build-dll.yml"
 
@@ -89,7 +90,9 @@ jobs:
             Copy-Item -LiteralPath "yy_bot_loader_x64.exe" -Destination (Join-Path $pkg "yy_bot_loader_x64.exe") -Force
           }
 
-          if (Test-Path -LiteralPath "yy_bot.ini") {
+          if (Test-Path -LiteralPath "src/yy_bot.ini") {
+            Copy-Item -LiteralPath "src/yy_bot.ini" -Destination (Join-Path $pkg "yy_bot.ini") -Force
+          } elseif (Test-Path -LiteralPath "yy_bot.ini") {
             Copy-Item -LiteralPath "yy_bot.ini" -Destination (Join-Path $pkg "yy_bot.ini") -Force
           } else {
             $ini = "[bot]`ncooldown_ms = 3000`ndedup_ttl_sec = 3600`ngc_interval_sec = 15`nwelcome_template = welcome {nick} ({uid})`n`n[hook]`ndry_run = 1`ntarget_module =`npattern =`n"
