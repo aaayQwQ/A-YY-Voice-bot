@@ -159,6 +159,9 @@ bool UnloadDll(DWORD pid, const wchar_t* dll_path) {
         return false;
     }
     FARPROC local_stop = GetProcAddress(local_image, "YYBot_StopAndWait");
+#ifndef _WIN64
+    if (!local_stop) local_stop = GetProcAddress(local_image, "_YYBot_StopAndWait@4");
+#endif
     if (!local_stop) {
         std::fwprintf(stderr, L"[ERR] DLL has no YYBot_StopAndWait export; refusing unsafe unload.\n");
         FreeLibrary(local_image);
