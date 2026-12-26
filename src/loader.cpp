@@ -42,7 +42,11 @@ DWORD FindPidByName(const wchar_t* name) {
 bool IsTarget64Bit(HANDLE hProc) {
     BOOL wow64 = FALSE;
     if (!IsWow64Process(hProc, &wow64)) return false;
+    #ifdef _WIN64
     return wow64 == FALSE;
+#else
+    return wow64 == TRUE;
+#endif
 }
 
 bool InjectDll(DWORD pid, const wchar_t* dll_path) {
@@ -123,7 +127,7 @@ int wmain(int argc, wchar_t** argv) {
     bool interactive = (argc < 2);
     if (interactive) {
         SetConsoleOutputCP(CP_UTF8);
-        const wchar_t* prompt = L"YY Voice Bot Loader (x64)\r\n请输入 YY 客户端进程名或 PID（例如 YY.exe），直接回车退出：\r\n> ";
+        const wchar_t* prompt = L"YY Voice Bot Loader\r\n请输入 YY 客户端进程名或 PID（例如 YY.exe），直接回车退出：\r\n> ";
         DWORD prompt_written = 0;
         WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), prompt, static_cast<DWORD>(wcslen(prompt)), &prompt_written, nullptr);
         DWORD input_len = 0;
@@ -131,7 +135,7 @@ int wmain(int argc, wchar_t** argv) {
         interactive_target[input_len] = L'\0';
         size_t len = wcslen(interactive_target);
         while (len > 0 && (interactive_target[len - 1] == L'\n' || interactive_target[len - 1] == L'\r')) {
-            interactive_target[--len] = L'\\0';
+            interactive_target[--len] = L'\0';
         }
         if (len == 0) {
             std::wprintf(L"未输入进程名，程序退出。\n");
@@ -144,7 +148,11 @@ int wmain(int argc, wchar_t** argv) {
     EnableDebugPrivilege();
 
     bool attach_only = false;
+    #ifdef _WIN64
     const wchar_t* dll_path = L"bot_hook_x64.dll";
+#else
+    const wchar_t* dll_path = L"bot_hook_x86.dll";
+#endif
     for (int i = 2; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"--attach-only") == 0) attach_only = true;
         else dll_path = argv[i];
