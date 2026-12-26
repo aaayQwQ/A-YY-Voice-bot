@@ -168,7 +168,7 @@ BOOL CALLBACK FindMainWindowForPid(HWND hwnd, LPARAM parameter) {
     DWORD owner_pid = 0;
     GetWindowThreadProcessId(hwnd, &owner_pid);
     if (owner_pid != search->pid || !IsWindowVisible(hwnd) ||
-        GetWindow(hwnd, GW_OWNER) != nullptr || GetWindowTextLengthW(hwnd) <= 0) return TRUE;
+        GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
 
     RECT rect{};
     if (!GetWindowRect(hwnd, &rect)) return TRUE;
@@ -313,7 +313,14 @@ bool SendChatMessageUtf8(const char* message, char* error, size_t error_size) {
         int count = 0;
         int best_score = 0;
         bool ambiguous = false;
+        static std::atomic<bool> scan_logged{false};
+        const bool log_scan = !scan_logged.exchange(true, std::memory_order_acq_rel);
         elements->get_Length(&count);
+        if (log_scan) {
+            char summary[96];
+            std::snprintf(summary, sizeof(summary), "YY UI Automation exposed %d edit controls", count);
+            AppendLog("UIA_SCAN", summary);
+        }
         for (int i = 0; i < count; ++i) {
             IUIAutomationElement* element = nullptr;
             if (FAILED(elements->GetElement(i, &element)) || !element) continue;
@@ -333,6 +340,18 @@ bool SendChatMessageUtf8(const char* message, char* error, size_t error_size) {
             if (automation_id) SysFreeString(automation_id);
 
             const int score = (enabled && focusable) ? ChatInputScore(name_text, id_text) : 0;
+            if (log_scan) {
+                char name_utf8[128]{};
+                char id_utf8[128]{};
+                if (!name_text.empty()) WideCharToMultiByte(CP_UTF8, 0, name_text.c_str(), -1,
+                                                             name_utf8, sizeof(name_utf8), nullptr, nullptr);
+                if (!id_text.empty()) WideCharToMultiByte(CP_UTF8, 0, id_text.c_str(), -1,
+                                                          id_utf8, sizeof(id_utf8), nullptr, nullptr);
+                char detail[320];
+                std::snprintf(detail, sizeof(detail), "name=%s | automation_id=%s | enabled=%d | focusable=%d | score=%d",
+                              name_utf8, id_utf8, enabled ? 1 : 0, focusable ? 1 : 0, score);
+                AppendLog("UIA_EDIT", detail);
+            }
             if (score > 0) {
                 IUnknown* unknown_pattern = nullptr;
                 IUIAutomationValuePattern* value_pattern = nullptr;
