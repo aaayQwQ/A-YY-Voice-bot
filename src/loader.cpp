@@ -118,12 +118,23 @@ DWORD WINAPI ReaderThread(LPVOID) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 2) {
-        std::fwprintf(stderr,
-            L"用法:\n"
-            L"  yy_bot_loader_x64.exe <PID|进程名.exe> [bot_hook_x64.dll路径] [--attach-only]\n"
-        );
-        return 1;
+    // Double-click friendly mode: ask for the YY process instead of exiting immediately.
+    wchar_t interactive_target[MAX_PATH] = {};
+    bool interactive = (argc < 2);
+    if (interactive) {
+        std::wprintf(L"YY Voice Bot Loader (x64)\n");
+        std::wprintf(L"请输入 YY 客户端进程名或 PID（例如 YY.exe），直接回车退出：\n> ");
+        if (!fgetws(interactive_target, MAX_PATH, stdin)) return 1;
+        size_t len = wcslen(interactive_target);
+        while (len > 0 && (interactive_target[len - 1] == L'\\n' || interactive_target[len - 1] == L'\\r')) {
+            interactive_target[--len] = L'\\0';
+        }
+        if (len == 0) {
+            std::wprintf(L"未输入进程名，程序退出。\n");
+            return 1;
+        }
+        argv[1] = interactive_target;
+        argc = 2;
     }
 
     EnableDebugPrivilege();
