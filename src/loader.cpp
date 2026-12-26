@@ -91,11 +91,22 @@ bool InjectDll(DWORD pid, const wchar_t* dll_path) {
         return false;
     }
 
-    WaitForSingleObject(hThread, 8000);
+    const DWORD wait_result = WaitForSingleObject(hThread, 15000);
+    DWORD remote_module = 0;
+    const bool loaded = wait_result == WAIT_OBJECT_0 &&
+                        GetExitCodeThread(hThread, &remote_module) &&
+                        remote_module != 0;
+    if (wait_result == WAIT_TIMEOUT) {
+        std::fwprintf(stderr, L"[ERR] Remote LoadLibrary timed out\\n");
+    } else if (wait_result == WAIT_OBJECT_0 && !loaded) {
+        std::fwprintf(stderr, L"[ERR] Remote LoadLibraryW failed (thread exit code: 0)\\n");
+    } else if (wait_result != WAIT_OBJECT_0) {
+        std::fwprintf(stderr, L"[ERR] Waiting for remote loader thread failed: %lu\\n", GetLastError());
+    }
     CloseHandle(hThread);
     VirtualFreeEx(hProc, rem, 0, MEM_RELEASE);
     CloseHandle(hProc);
-    return true;
+    return loaded;
 }
 
 DWORD WINAPI ReaderThread(LPVOID) {
@@ -178,14 +189,25 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t pipe_name[128];
     _snwprintf_s(pipe_name, _TRUNCATE, L"\\\\.\\pipe\\yy_bot_v1_%lu", pid);
 
-    for (int i = 0; i < 30; ++i) {
-        if (WaitNamedPipeW(pipe_name, 500)) break;
-        Sleep(200);
-    }
+    // Retry startup races and busy single-instance pipe connections.
+    const ULONGLONG connect_deadline = GetTickCount64() + 30000ULL;
+    DWORD pipe_error = ERROR_SUCCESS;
+    while (GetTickCount64() < connect_deadline) {
+        g_pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                             OPEN_EXISTING, 0, nullptr);
+        if (g_pipe != INVALID_HANDLE_VALUE) break;
 
-    g_pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        pipe_error = GetLastError();
+        if (pipe_error == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(pipe_name, 1000);
+        } else if (pipe_error == ERROR_FILE_NOT_FOUND) {
+            Sleep(200);
+        } else {
+            break;
+        }
+    }
     if (g_pipe == INVALID_HANDLE_VALUE) {
-        std::fwprintf(stderr, L"[ERR] Pipe connect failed: %lu\n", GetLastError());
+        std::fwprintf(stderr, L"[ERR] Pipe connect failed: %lu\\n", pipe_error);
         return 5;
     }
 
